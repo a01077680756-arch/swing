@@ -41,13 +41,11 @@ input[type=range]{width:100%}
   </div>
   <label for="hand">라켓 잡는 손</label>
   <select id="hand"><option value="right">오른손</option><option value="left">왼손</option></select>
-  <label for="turn">몸을 돌려야 하는 각도 <span id="turnVal"></span></label>
-  <input id="turn" type="range" min="0" max="80" step="5" value="30">
   <label for="sens">민감도 <span id="sensVal"></span> (안 세지면 올리고, 막 세지면 내리세요)</label>
   <input id="sens" type="range" min="1" max="10" value="5">
   <label><input id="voice" type="checkbox" checked> 숫자 소리로 읽어 주기</label>
   <div id="today" style="margin-top:10px"></div>
-  <div style="opacity:.6;font-size:13px">버전 6 · 방향 설정 · 50% · 0.4초</div>
+  <div style="opacity:.6;font-size:13px">버전 8 · 몸 80~90°</div>
 </main>
 
 <script id="detector">
@@ -59,38 +57,39 @@ function progress(p,cal){
   return d.reduce((s,v,i)=>s+v*(p[i]-cal.back.p[i]),0)/len;
 }
 function createDetector(){
-  let prev=null, speed=0, armed=false, fastAt=-1e9, pending=0, far=0, backYaw=0;
+  let prev=null, speed=0, armed=false, fastAt=-1e9, pending=0, far=0, turned=false, best=0;
   function reset(){prev=null;speed=0;armed=false;fastAt=-1e9;pending=0;}
   return {
     reset,
-    // p: 어깨 중심 기준 손목 위치(m), yaw: 어깨 방향(도), t: 밀리초
-    update(p,yaw,t,cal,minSpeed,minTurn){
-      if(prev && t-prev.t>300) reset();
+    // p: 어깨 중심 기준 손목 위치(m), angle: 카메라 기준 몸통 각도(0=정면, 90=옆), t: 밀리초
+    update(p,angle,t,cal,minSpeed){
+      const inRange=angle>=80 && angle<=100;
+      if(prev && t-prev.t>600) reset();
       if(prev && t>prev.t){
         const d=Math.hypot(p[0]-prev.p[0],p[1]-prev.p[1],p[2]-prev.p[2]);
         speed=speed*0.4+d/((t-prev.t)/1000)*0.6;
       }
       prev={p,t};
       const q=progress(p,cal);
-      const calTurn=wrap(cal.front.yaw-cal.back.yaw);
       if(pending){
         far=Math.max(far,q);
-        if(q<0.5 || far-q>0.3){pending=0;return {q,cancel:true};}
-        if(t-pending>=400){pending=0;return {q,swing:true};}
+        turned=turned||inRange; best=Math.max(best,angle);
+        if(q<0.5 || far-q>0.4){pending=0;return {q,cancel:true};}
+        if(t-pending>=400){
+          pending=0;
+          return turned?{q,swing:true}:{q,why:'몸 각도 '+Math.round(best)+'° (80~90° 필요)'};
+        }
         return {q,wait:true};
       }
-      if(q<0.25){
-        // 뒤로 가장 많이 돌아간 어깨 각도를 기억
-        if(!armed){fastAt=-1e9;backYaw=yaw;}
-        else if(wrap(yaw-backYaw)*(Math.sign(calTurn)||1)<0) backYaw=yaw;
+      if(q<0.35){
+        if(!armed){fastAt=-1e9;turned=false;best=0;}
         armed=true;
       }
       if(speed>minSpeed) fastAt=t;
+      if(armed){turned=turned||inRange; best=Math.max(best,angle);}
       if(armed && q>0.5){
         armed=false; // 이번 시도는 끝. 다시 뒤(25% 아래)로 가야 다음 1회
-        const turn=wrap(yaw-backYaw)*(Math.sign(calTurn)||1);
-        if(t-fastAt>500) return {q,why:'더 빠르게 휘두르세요'};
-        if(turn<Math.min(minTurn,Math.abs(calTurn)*0.6)) return {q,why:'몸을 더 돌리세요'};
+        if(t-fastAt>800) return {q,why:'더 빠르게 휘두르세요'};
         pending=t; far=q; return {q,hit:true};
       }
       return {q};
@@ -112,11 +111,10 @@ function save(k,v){try{localStorage.setItem(k,v)}catch{}}
 let total=+load('total-'+day(),0);
 $('hand').value=load('hand','right');
 $('sens').value=load('sens',5);
-$('turn').value=load('turn2',30);
 let cal=null, setting=null;
 try{cal=JSON.parse(load('cal','null'))}catch{}
 const threshold=()=>7.5-$('sens').value*0.6;   // 민감도 5 → 4.5
-function show(){$('count').textContent=count;$('today').textContent='오늘 총 '+total+'회';$('sensVal').textContent=$('sens').value;$('turnVal').textContent=$('turn').value+'°';}
+function show(){$('count').textContent=count;$('today').textContent='오늘 총 '+total+'회';$('sensVal').textContent=$('sens').value;}
 function add(n){
   if(n<0 && count===0) return;
   count+=n; total=Math.max(0,total+n); save('total-'+day(),total); show();
@@ -143,7 +141,7 @@ function calibrate(p,yaw,t){
   }
   const next={back:setting.back,front:pose};
   setting=null; det.reset();
-  if(Math.hypot(...next.front.p.map((v,i)=>v-next.back.p[i]))<0.35){say('다시 해 주세요');$('status').textContent='두 자세가 너무 가까워요. 방향 설정을 다시 눌러 주세요';return;}
+  if(Math.hypot(...next.front.p.map((v,i)=>v-next.back.p[i]))<0.25){say('다시 해 주세요');$('status').textContent='두 자세가 너무 가까워요. 방향 설정을 다시 눌러 주세요';return;}
   cal=next; save('cal',JSON.stringify(cal)); say('설정 완료');
   note='설정 완료! 스윙하세요';noteUntil=t+2000;
 }
@@ -194,9 +192,9 @@ function frame(){
   if(canvas.width!==w){canvas.width=w;canvas.height=h;}
   ctx.clearRect(0,0,w,h);
   const right=$('hand').value==='right';
-  const need=p && [11,12,right?16:15].every(i=>p[i].visibility>0.5);
+  const need=p && p[11].visibility>0.4 && p[12].visibility>0.4 && p[right?16:15].visibility>0.15;
   if(!need){
-    det.reset(); $('bar').style.width='0';
+    $('bar').style.width='0';
     if(setting) calibrate(null,0,t);
     else $('status').textContent='상체와 라켓 손이 다 보이게 뒤로 가 주세요';
     return;
@@ -212,14 +210,18 @@ function frame(){
   const yaw=Math.atan2(wp[11].z-wp[12].z,wp[11].x-wp[12].x)*180/Math.PI;
   if(setting){calibrate(pos,yaw,t);return;}
   if(!cal){$('status').textContent='먼저 "방향 설정"을 눌러 주세요';return;}
-  const r=det.update(pos,yaw,t,cal,threshold()*0.3,+$('turn').value);
+  // 어깨와 골반 중 덜 돌아간 쪽 (골반이 안 보이면 어깨만)
+  const facingAngle=(a,b)=>Math.abs(Math.atan2(wp[a].z-wp[b].z,wp[a].x-wp[b].x))*180/Math.PI;
+  const hips=p[23].visibility>0.4&&p[24].visibility>0.4;
+  const angle=hips?Math.min(facingAngle(11,12),facingAngle(23,24)):facingAngle(11,12);
+  const r=det.update(pos,angle,t,cal,threshold()*0.28);
   const percent=Math.round(Math.max(0,Math.min(1,r.q))*100);
   $('bar').style.width=percent+'%';
   if(r.hit){note='좋아요! 0.4초 유지';noteUntil=t+400;}
   if(r.cancel){note='라켓이 뒤로 가서 취소';noteUntil=t+1500;}
   if(r.why){note=r.why;noteUntil=t+1500;}
   if(r.swing){add(1);feedback();note='성공!';noteUntil=t+800;}
-  $('status').textContent=t<noteUntil?note:'스윙 위치 '+percent+'%';
+  $('status').textContent=t<noteUntil?note:'스윙 '+percent+'% · 몸 '+Math.round(angle)+'°';
 }
 
 function stop(){
@@ -253,7 +255,6 @@ $('reset').onclick=()=>{count=0;show();};
 $('minus').onclick=()=>add(-1);
 $('hand').onchange=()=>{save('hand',$('hand').value);cal=null;save('cal','null');det.reset();};
 $('sens').oninput=()=>{save('sens',$('sens').value);show();};
-$('turn').oninput=()=>{save('turn2',$('turn').value);show();};
 $('calib').onclick=()=>{
   if(!running){$('status').textContent='먼저 시작 버튼을 눌러 주세요';return;}
   setting={step:'back',end:performance.now()+6000,samples:[]};
