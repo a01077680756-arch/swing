@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>빈스윙 카운터</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0f1a14;color:#fff;font-family:system-ui,sans-serif;text-align:center}
+main{max-width:520px;margin:0 auto;padding:12px 12px calc(20px + env(safe-area-inset-bottom))}
+.stage{position:relative;background:#000;border-radius:14px;overflow:hidden;min-height:240px}
+video,canvas{width:100%;display:block}
+canvas{position:absolute;inset:0;height:100%}
+.mirror{transform:scaleX(-1)}
+#count{position:absolute;left:0;right:0;top:4px;font-size:110px;font-weight:800;color:#d7f53c;text-shadow:0 3px 12px #000}
+#status{margin:10px 0;min-height:1.4em}
+.meter{height:10px;background:#263a2d;border-radius:5px;overflow:hidden}
+#bar{height:100%;width:0;background:#d7f53c}
+button,select{font-size:17px;padding:13px;border-radius:12px;border:0;background:#263a2d;color:#fff;width:100%}
+#start{background:#d7f53c;color:#111;font-weight:700;font-size:21px;margin:12px 0 8px}
+.row{display:flex;gap:8px;margin-bottom:8px}
+label{display:block;text-align:left;margin:12px 0 4px;font-size:15px}
+input[type=range]{width:100%}
+</style>
+</head>
+<body>
+<main>
+  <div class="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+    <div id="count">0</div>
+  </div>
+  <div id="status">시작 버튼을 눌러 주세요</div>
+  <div class="meter"><div id="bar"></div></div>
+  <button id="start">시작</button>
+  <button id="calib" style="margin-bottom:8px">방향 설정 (뒤 자세 → 앞 자세)</button>
+  <div class="row">
+    <button id="flip">카메라 전환</button>
+    <button id="minus">-1</button>
+    <button id="reset">0으로</button>
+  </div>
+  <label for="hand">라켓 잡는 손</label>
+  <select id="hand"><option value="right">오른손</option><option value="left">왼손</option></select>
+  <label for="turn">몸을 돌려야 하는 각도 <span id="turnVal"></span></label>
+  <input id="turn" type="range" min="0" max="80" step="5" value="30">
+  <label for="sens">민감도 <span id="sensVal"></span> (안 세지면 올리고, 막 세지면 내리세요)</label>
+  <input id="sens" type="range" min="1" max="10" value="5">
+  <label><input id="voice" type="checkbox" checked> 숫자 소리로 읽어 주기</label>
+  <div id="today" style="margin-top:10px"></div>
+  <div style="opacity:.6;font-size:13px">버전 6 · 방향 설정 · 50% · 0.4초</div>
+</main>
+
+<script id="detector">
+// 뒤 자세 = 0%, 앞 자세 = 100%. 뒤에서 출발해 앞으로 50%를 넘고 0.4초 유지하면 1회
+const wrap=a=>((a+540)%360)-180;
+function progress(p,cal){
+  const d=cal.front.p.map((v,i)=>v-cal.back.p[i]);
+  const len=d.reduce((s,v)=>s+v*v,0);
+  return d.reduce((s,v,i)=>s+v*(p[i]-cal.back.p[i]),0)/len;
+}
+function createDetector(){
+  let prev=null, speed=0, armed=false, fastAt=-1e9, pending=0, far=0, backYaw=0;
+  function reset(){prev=null;speed=0;armed=false;fastAt=-1e9;pending=0;}
+  return {
+    reset,
+    // p: 어깨 중심 기준 손목 위치(m), yaw: 어깨 방향(도), t: 밀리초
+    update(p,yaw,t,cal,minSpeed,minTurn){
+      if(prev && t-prev.t>300) reset();
+      if(prev && t>prev.t){
+        const d=Math.hypot(p[0]-prev.p[0],p[1]-prev.p[1],p[2]-prev.p[2]);
+        speed=speed*0.4+d/((t-prev.t)/1000)*0.6;
+      }
+      prev={p,t};
+      const q=progress(p,cal);
+      const calTurn=wrap(cal.front.yaw-cal.back.yaw);
+      if(pending){
+        far=Math.max(far,q);
+        if(q<0.5 || far-q>0.3){pending=0;return {q,cancel:true};}
+        if(t-pending>=400){pending=0;return {q,swing:true};}
+        return {q,wait:true};
+      }
+      if(q<0.25){
+        // 뒤로 가장 많이 돌아간 어깨 각도를 기억
+        if(!armed){fastAt=-1e9;backYaw=yaw;}
+        else if(wrap(yaw-backYaw)*(Math.sign(calTurn)||1)<0) backYaw=yaw;
+        armed=true;
+      }
+      if(speed>minSpeed) fastAt=t;
+      if(armed && q>0.5){
+        armed=false; // 이번 시도는 끝. 다시 뒤(25% 아래)로 가야 다음 1회
+        const turn=wrap(yaw-backYaw)*(Math.sign(calTurn)||1);
+        if(t-fastAt>500) return {q,why:'더 빠르게 휘두르세요'};
+        if(turn<Math.min(minTurn,Math.abs(calTurn)*0.6)) return {q,why:'몸을 더 돌리세요'};
+        pending=t; far=q; return {q,hit:true};
+      }
+      return {q};
+    }
+  };
+}
+</script>
+
+<script type="module">
+const VER='0.10.14';
+const $=id=>document.getElementById(id);
+const video=$('video'), canvas=$('overlay'), ctx=canvas.getContext('2d');
+const det=createDetector();
+let landmarker=null, stream=null, running=false, facing='user', count=0, lastVideoTime=-1, audio=null, lock=null, busy=false, note='', noteUntil=0;
+
+const day=()=>new Date().toLocaleDateString('sv');
+function load(k,d){try{return localStorage.getItem(k)??d}catch{return d}}
+function save(k,v){try{localStorage.setItem(k,v)}catch{}}
+let total=+load('total-'+day(),0);
+$('hand').value=load('hand','right');
+$('sens').value=load('sens',5);
+$('turn').value=load('turn2',30);
+let cal=null, setting=null;
+try{cal=JSON.parse(load('cal','null'))}catch{}
+const threshold=()=>7.5-$('sens').value*0.6;   // 민감도 5 → 4.5
+function show(){$('count').textContent=count;$('today').textContent='오늘 총 '+total+'회';$('sensVal').textContent=$('sens').value;$('turnVal').textContent=$('turn').value+'°';}
+function add(n){
+  if(n<0 && count===0) return;
+  count+=n; total=Math.max(0,total+n); save('total-'+day(),total); show();
+}
+function say(text){
+  if($('voice').checked && window.speechSynthesis){
+    speechSynthesis.cancel();
+    const u=new SpeechSynthesisUtterance(text); u.lang='ko-KR';
+    setTimeout(()=>speechSynthesis.speak(u),120);
+  }
+}
+// 방향 설정: 각 자세를 6초 준비 시간 뒤 마지막 1초 평균으로 저장
+function calibrate(p,yaw,t){
+  const left=setting.end-t;
+  $('status').textContent=(setting.step==='back'?'라켓을 뒤로 뺀 자세 ':'앞으로 휘두른 끝 자세 ')+Math.max(0,Math.ceil(left/1000));
+  if(p && left<1000) setting.samples.push({p,yaw});
+  if(left>0) return;
+  if(setting.samples.length<3){setting=null;say('다시 해 주세요');$('status').textContent='몸이 안 보였어요. 방향 설정을 다시 눌러 주세요';return;}
+  const mid=a=>a.sort((x,y)=>x-y)[a.length>>1];
+  const s=setting.samples, pose={p:[0,1,2].map(i=>mid(s.map(v=>v.p[i]))),yaw:s[0].yaw+mid(s.map(v=>wrap(v.yaw-s[0].yaw)))};
+  if(setting.step==='back'){
+    setting={step:'front',end:t+5000,samples:[],back:pose};
+    say('이제 앞으로 휘두른 자세로 멈추세요');return;
+  }
+  const next={back:setting.back,front:pose};
+  setting=null; det.reset();
+  if(Math.hypot(...next.front.p.map((v,i)=>v-next.back.p[i]))<0.35){say('다시 해 주세요');$('status').textContent='두 자세가 너무 가까워요. 방향 설정을 다시 눌러 주세요';return;}
+  cal=next; save('cal',JSON.stringify(cal)); say('설정 완료');
+  note='설정 완료! 스윙하세요';noteUntil=t+2000;
+}
+function feedback(){
+  if(audio){
+    const o=audio.createOscillator(), g=audio.createGain();
+    o.frequency.value=880; g.gain.value=0.3; o.connect(g).connect(audio.destination);
+    o.start(); o.stop(audio.currentTime+0.1);
+  }
+  if($('voice').checked && window.speechSynthesis){
+    speechSynthesis.cancel();
+    const u=new SpeechSynthesisUtterance(String(count)); u.lang='ko-KR';
+    setTimeout(()=>speechSynthesis.speak(u),120);
+  }
+}
+
+async function loadModel(){
+  if(landmarker) return;
+  const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@'+VER;
+  const {PoseLandmarker,FilesetResolver}=await import(base+'/vision_bundle.mjs');
+  const files=await FilesetResolver.forVisionTasks(base+'/wasm');
+  const options=delegate=>({
+    baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',delegate},
+    runningMode:'VIDEO', numPoses:1
+  });
+  try{landmarker=await PoseLandmarker.createFromOptions(files,options('GPU'));}
+  catch{landmarker=await PoseLandmarker.createFromOptions(files,options('CPU'));}
+}
+function stopCamera(){stream?.getTracks().forEach(t=>t.stop());stream=null;}
+async function openCamera(){
+  stopCamera();
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:640},height:{ideal:480}},audio:false});
+  video.srcObject=stream; await video.play();
+  video.classList.toggle('mirror',facing==='user');
+  canvas.classList.toggle('mirror',facing==='user');
+  det.reset(); lastVideoTime=-1;
+}
+async function keepAwake(){try{lock=await navigator.wakeLock?.request('screen')}catch{}}
+
+function frame(){
+  if(!running) return;
+  requestAnimationFrame(frame);
+  if(video.readyState<2 || video.currentTime===lastVideoTime) return;
+  lastVideoTime=video.currentTime;
+  const t=performance.now();
+  const res=landmarker.detectForVideo(video,t), p=res.landmarks[0], wp=res.worldLandmarks[0];
+  const w=video.videoWidth,h=video.videoHeight;
+  if(canvas.width!==w){canvas.width=w;canvas.height=h;}
+  ctx.clearRect(0,0,w,h);
+  const right=$('hand').value==='right';
+  const need=p && [11,12,right?16:15].every(i=>p[i].visibility>0.5);
+  if(!need){
+    det.reset(); $('bar').style.width='0';
+    if(setting) calibrate(null,0,t);
+    else $('status').textContent='상체와 라켓 손이 다 보이게 뒤로 가 주세요';
+    return;
+  }
+  const P=i=>({x:p[i].x*w,y:p[i].y*h});
+  const W=P(right?16:15);
+  ctx.strokeStyle='#d7f53c';ctx.lineWidth=4;ctx.beginPath();
+  for(const [a,b] of [[11,12],[11,13],[13,15],[12,14],[14,16]]){ctx.moveTo(P(a).x,P(a).y);ctx.lineTo(P(b).x,P(b).y);}
+  ctx.stroke();
+  ctx.fillStyle='#ff5a3c';ctx.beginPath();ctx.arc(W.x,W.y,10,0,7);ctx.fill();
+  const j=right?16:15;
+  const pos=['x','y','z'].map(k=>wp[j][k]-(wp[11][k]+wp[12][k])/2);
+  const yaw=Math.atan2(wp[11].z-wp[12].z,wp[11].x-wp[12].x)*180/Math.PI;
+  if(setting){calibrate(pos,yaw,t);return;}
+  if(!cal){$('status').textContent='먼저 "방향 설정"을 눌러 주세요';return;}
+  const r=det.update(pos,yaw,t,cal,threshold()*0.3,+$('turn').value);
+  const percent=Math.round(Math.max(0,Math.min(1,r.q))*100);
+  $('bar').style.width=percent+'%';
+  if(r.hit){note='좋아요! 0.4초 유지';noteUntil=t+400;}
+  if(r.cancel){note='라켓이 뒤로 가서 취소';noteUntil=t+1500;}
+  if(r.why){note=r.why;noteUntil=t+1500;}
+  if(r.swing){add(1);feedback();note='성공!';noteUntil=t+800;}
+  $('status').textContent=t<noteUntil?note:'스윙 위치 '+percent+'%';
+}
+
+function stop(){
+  running=false; setting=null; stopCamera(); lock?.release().catch(()=>{});
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  $('start').textContent='시작'; $('status').textContent='멈춤';
+}
+$('start').onclick=async()=>{
+  if(busy) return;
+  if(running){stop();return;}
+  busy=true;
+  try{
+    audio??=new (window.AudioContext||window.webkitAudioContext)(); audio.resume();
+    window.speechSynthesis?.speak(new SpeechSynthesisUtterance(' '));
+    $('status').textContent='카메라 켜는 중...';
+    await openCamera();
+    $('status').textContent='동작 인식 준비 중... (처음엔 잠시 걸려요)';
+    await loadModel();
+    running=true; $('start').textContent='멈춤'; keepAwake(); frame();
+  }catch(e){
+    stopCamera();
+    $('status').textContent=e.name==='NotAllowedError'?'카메라 권한을 허용해 주세요':'실행 실패: 인터넷 연결과 https 주소를 확인해 주세요 ('+e.message+')';
+  }finally{busy=false;}
+};
+$('flip').onclick=async()=>{
+  facing=facing==='user'?'environment':'user';
+  if(running){try{await openCamera()}catch(e){stop();$('status').textContent='카메라 전환 실패'}}
+  else $('status').textContent=facing==='user'?'앞 카메라 선택':'뒤 카메라 선택';
+};
+$('reset').onclick=()=>{count=0;show();};
+$('minus').onclick=()=>add(-1);
+$('hand').onchange=()=>{save('hand',$('hand').value);cal=null;save('cal','null');det.reset();};
+$('sens').oninput=()=>{save('sens',$('sens').value);show();};
+$('turn').oninput=()=>{save('turn2',$('turn').value);show();};
+$('calib').onclick=()=>{
+  if(!running){$('status').textContent='먼저 시작 버튼을 눌러 주세요';return;}
+  setting={step:'back',end:performance.now()+6000,samples:[]};
+  det.reset(); say('라켓을 뒤로 빼고 멈추세요');
+};
+document.addEventListener('visibilitychange',()=>{if(running&&document.visibilityState==='visible')keepAwake();});
+show();
+</script>
+</body>
+</html>
